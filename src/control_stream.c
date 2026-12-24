@@ -29,6 +29,7 @@
 #include "mbedtls/gcm.h"
 
 #include "control_stream.h"
+#include "input_retry_timing.h"
 #include "diag_log.h"
 #include "shared.h"
 #include "decode_flags.h"
@@ -423,8 +424,11 @@ static void retx_ack(unsigned char channel, unsigned short seq)
 static int input_retx_scan(int sock, const struct sockaddr_in *dst)
 {
     int i, sent = 0, failed = 0;
-    u32 now = sceKernelGetSystemTimeLow();
+    u32 now;
     if (input_lock() < 0) return 0;
+    /* A sender may publish a new slot while we wait for the lock. Sample
+     * after acquiring it so unsigned elapsed time cannot underflow. */
+    now = sceKernelGetSystemTimeLow();
     for (i = 0; i < RETX_SLOTS; i++) {
         retx_entry_t *e = &input_retx_ring[i];
         u32 retry_delay = s_rto_us;
@@ -1600,11 +1604,8 @@ static int ctrl_ping_thread(SceSize args, void *argp)
             }
         }
 
-        /* ── Retransmit scan: resend un-ACKed reliable packets ─────
-         * This fills gaps from WiFi packet loss, preventing the server's
-         * ENet dispatch queue from permanently stalling on a missing seq.
-         * Runs every ping cycle (100ms). Only retransmits packets that
-         * haven't been ACKed within 300ms, up to RETX_MAX_TRIES times. */
+        /* Scan both reliable queues at the normal heartbeat cadence.
+         * Only due packets are retransmitted (adaptive RTO and backoff). */
         if (ctrl_socket >= 0) {
             int retx_count = retx_scan(ctrl_socket, &dst);
             if (retx_count > 0 && (count <= 5 || (count % 100) == 0)) {
@@ -1612,7 +1613,25 @@ static int ctrl_ping_thread(SceSize args, void *argp)
             }
         }
 
-        sceKernelDelayThread(100000); /* 100 ms — matches moonlight-common-c ping interval */
+        /* Keep the normal 100 ms heartbeat, but service input retries
+         * between pings. Otherwise the 50 ms minimum RTO can be rounded
+         * up by almost an entire heartbeat, blocking later button events
+         * on the same reliable channel. Sleep, rather than busy-poll; do
+         * not accelerate normal control retransmits or the ping itself. */
+        {
+            u32 wait_start = sceKernelGetSystemTimeLow();
+            u32 delay;
+            while (ctrl_running && me_running &&
+                   (delay = input_retry_wait_slice_us(wait_start,
+                               sceKernelGetSystemTimeLow())) != 0) {
+                sceKernelDelayThread(delay);
+                if (ctrl_running && me_running && ctrl_socket >= 0 &&
+                    input_retry_wait_slice_us(wait_start,
+                        sceKernelGetSystemTimeLow()) != 0) {
+                    input_retx_scan(ctrl_socket, &dst);
+                }
+            }
+        }
 
         /* Graceful drain: after receiving DISCONNECT, keep running for
          * up to 5 seconds so the decode thread can process queued frames
